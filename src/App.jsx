@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
-import { BarChart3, Banknote, Package, Users, DollarSign, ClipboardList, TrendingUp, Plus, Edit2, Trash2, X, Save, Download, ShoppingCart, Wallet, Search, Filter, ChevronLeft, ChevronRight, ChevronDown, Maximize2, Minimize2 } from 'lucide-react';
+import { BarChart3, Banknote, Package, Users, DollarSign, ClipboardList, TrendingUp, Plus, Edit2, Trash2, X, Save, Download, ShoppingCart, Wallet, Search, Filter, ChevronLeft, ChevronRight, ChevronDown, Maximize2, Minimize2, RotateCcw } from 'lucide-react';
 import { supabase } from './supabaseClient';
 import { OASIS_LOGO } from './oasisLogo';
 import { PRINT_FONT_FACES, PRINT_FONT_STACK } from './printFont';
@@ -746,6 +746,8 @@ export default function NorthernWaterSystemApp() {
   const [paymentsFilterDate, setPaymentsFilterDate] = useState('');
   const [debtsSearch, setDebtsSearch] = useState('');
   const [invoiceDetail, setInvoiceDetail] = useState(null);
+  // Customer-return form shown inside the invoice detail modal (migration 036).
+  const [returnForm, setReturnForm] = useState(null);
   // The open customer card, held as an ID rather than the customer object: the
   // card is looked up from state on every render, so a sale or payment recorded
   // from inside it shows the new balance instead of a stale snapshot.
@@ -1288,7 +1290,36 @@ export default function NorthernWaterSystemApp() {
   // counted then. Both legs are excluded from every cash figure, which cannot
   // change any total precisely BECAUSE they cancel; it only stops one receipt
   // being read as two collections. An on-account row is real money and stays in.
-  const isCashMovement = (p) => (p?.kind || 'invoice') !== 'credit_applied';
+  //
+  // 'return_credit' (migration 036) is the same idea: the two legs that settle
+  // a customer-return credit note against the invoice the goods came from. No
+  // money moved, so neither leg is a collection.
+  const isCashMovement = (p) => {
+    const kind = p?.kind || 'invoice';
+    return kind !== 'credit_applied' && kind !== 'return_credit';
+  };
+
+  // Customer returns (migration 036). A return is a credit-note sale (CRN-###)
+  // with `return_of_sale_id` pointing at the invoice the goods came from. Its
+  // value is settled against that invoice by two 'return_credit' legs, so the
+  // invoice's `paid` includes what was returned — `returnedOn` separates it out
+  // again wherever "paid" has to mean money received.
+  const isReturnNote = (s) => s?.return_of_sale_id != null;
+  const returnNotesFor = (saleId) => state.sales.filter(s => s.return_of_sale_id === saleId);
+  const returnedOn = (saleId) => Math.round(
+    state.payments
+      .filter(p => p.kind === 'return_credit' && p.saleId === saleId)
+      .reduce((sum, p) => sum + (Number(p.amount) || 0), 0) * 100
+  ) / 100;
+  // Cartons already returned from each line of an invoice, keyed by line index.
+  const returnedQtyByLine = (saleId) => {
+    const byLine = {};
+    returnNotesFor(saleId).forEach(r => (r.items || []).forEach(it => {
+      if (it.returnOfLine == null) return;
+      byLine[it.returnOfLine] = (byLine[it.returnOfLine] || 0) - (Number(it.quantity) || 0);
+    }));
+    return byLine;
+  };
 
   // KES to the cent. Allocation splits and remainders are compared for equality
   // all over the lump-sum flow, and float residue there would either strand a
@@ -3314,11 +3345,25 @@ export default function NorthernWaterSystemApp() {
   const downloadInvoiceAsPDF = (sale) => {
     if (!sale) return;
     const customer = state.customers.find(c => c.id === sale.customerId);
-    const paid = sale.paid || 0;
-    const balance = sale.total - paid;
+    // Customer returns (migration 036). An invoice's `paid` includes the value
+    // of goods returned against it, so the document splits the two: "Paid" is
+    // money received, "Less returns" is the credit-note value. A credit note
+    // itself prints as CREDIT NOTE with only its credit total.
+    const isRN = isReturnNote(sale);
+    const returned = isRN ? 0 : returnedOn(sale.id);
+    const returnNotes = isRN ? [] : returnNotesFor(sale.id);
+    const originalInvoice = isRN ? state.sales.find(s => s.id === sale.return_of_sale_id) : null;
+    const paid = (sale.paid || 0) - returned;
+    const balance = sale.total - returned - paid;
     const fmt = (n) => Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-    const statusLabel = balance <= 0 ? 'PAID' : paid > 0 ? 'PARTIALLY PAID' : 'UNPAID';
-    const statusColor = balance <= 0 ? '#10b981' : paid > 0 ? '#d97706' : '#e11d48';
+    const docTitle = isRN ? 'CREDIT NOTE' : 'INVOICE';
+    const docNote = isRN
+      ? `Goods returned from ${escapeHtml(originalInvoice?.invoiceNumber || `Sale #${sale.return_of_sale_id}`)}${sale.return_reason ? ` — ${escapeHtml(sale.return_reason)}` : ''}`
+      : returnNotes.length
+        ? `Returns: ${returnNotes.map(r => `${escapeHtml(r.invoiceNumber)} (${escapeHtml(r.date)})`).join(', ')}`
+        : '';
+    const statusLabel = isRN ? 'CREDIT NOTE' : balance <= 0 ? 'PAID' : paid > 0 ? 'PARTIALLY PAID' : 'UNPAID';
+    const statusColor = isRN ? '#64748b' : balance <= 0 ? '#10b981' : paid > 0 ? '#d97706' : '#e11d48';
 
     const rows = sale.items.map(item => {
       const amount = item.subtotal || (item.quantity * item.price);
@@ -3389,8 +3434,9 @@ export default function NorthernWaterSystemApp() {
           </div>
 
           <div class="title">
-            <h2>INVOICE</h2>
+            <h2>${docTitle}</h2>
             <div class="meta"><strong>${escapeHtml(sale.invoiceNumber)}</strong> &nbsp;•&nbsp; ${escapeHtml(sale.date)}</div>
+            ${docNote ? `<div class="meta">${docNote}</div>` : ''}
           </div>
 
           <div class="billto">
@@ -3408,9 +3454,11 @@ export default function NorthernWaterSystemApp() {
           </table>
 
           <div class="totals">
+            ${isRN ? `<div class="row grand"><span>Credit</span><span>KES ${fmt(sale.total)}</span></div>` : `
             <div class="row"><span>Total</span><span>KES ${fmt(sale.total)}</span></div>
+            ${returned ? `<div class="row"><span>Less returns</span><span>KES ${fmt(-returned)}</span></div>` : ''}
             <div class="row"><span>Paid</span><span>KES ${fmt(paid)}</span></div>
-            <div class="row grand"><span>Balance Due</span><span class="${balance > 0 ? 'balance' : ''}">KES ${fmt(balance)}</span></div>
+            <div class="row grand"><span>Balance Due</span><span class="${balance > 0 ? 'balance' : ''}">KES ${fmt(balance)}</span></div>`}
           </div>
 
           <div><span class="status">${statusLabel}</span></div>
@@ -3621,13 +3669,21 @@ export default function NorthernWaterSystemApp() {
     const entries = state.sales
       .filter(s => s.customerId === customer.id)
       .map(s => {
-        const charged = s.total || 0;
-        const paid = s.paid || 0;
+        // Customer returns (migration 036): the value returned is settled into
+        // the invoice's `paid`. On a statement "Paid" must mean money, so the
+        // return comes off "Charged" instead and is named in the description.
+        // Charged - Paid = Outstanding still holds on every row. The credit
+        // note itself is fully settled and drops out below.
+        const returned = returnedOn(s.id);
+        const charged = (s.total || 0) - returned;
+        const paid = (s.paid || 0) - returned;
         const items = (s.items || []).map(i => `${i.quantity}× ${documentSizeLabel(i.size)}`).join(', ');
+        const returnRefs = returned ? returnNotesFor(s.id).map(r => r.invoiceNumber).join(', ') : '';
         return {
           date: s.date,
           ref: s.invoiceNumber || `Sale #${s.id}`,
-          desc: items || (charged < 0 ? 'Credit note' : 'Invoice'),
+          desc: (items || (charged < 0 ? 'Credit note' : 'Invoice')) +
+            (returned ? ` (less returns ${returnRefs}: KES ${fmt(returned)})` : ''),
           charged,
           paid,
           outstanding: Math.round((charged - paid) * 100) / 100,
@@ -3928,6 +3984,15 @@ export default function NorthernWaterSystemApp() {
     const sale = state.sales.find(s => s.id === id);
     if (!sale) return;
 
+    // Customer returns (migration 036) have their own exact inverse; the
+    // database refuses delete_sale on either half.
+    if (isReturnNote(sale)) { await handleDeleteReturn(sale); return; }
+    const notes = returnNotesFor(id);
+    if (notes.length) {
+      alert(`${sale.invoiceNumber} has a customer return against it (${notes.map(r => r.invoiceNumber).join(', ')}). Delete the return first.`);
+      return;
+    }
+
     // Consignment sales must not be deleted through this flow: their stock was
     // deducted at DELIVERY, not at the sale, so the normal reversal below would
     // add cartons back that were never taken here — silently inflating stock.
@@ -3986,6 +4051,132 @@ export default function NorthernWaterSystemApp() {
       ...applyRpcRows(data),
     });
     console.log('✅ Sale deleted and reversed in Supabase');
+  };
+
+  // Customer returns (migration 036). Admin only, credited at the invoice's own
+  // prices (the server reads them; we send only line index + cartons), cartons
+  // back to finished goods. One transaction server-side: the CRN credit note,
+  // the two settling legs, the stock and the balance land together or not at
+  // all. `returnForm` (declared with invoiceDetail) lives inside the invoice detail modal.
+
+  // Why this sale cannot take a return, or null when it can. Mirrors the
+  // refusals in record_customer_return so the button only shows where it works.
+  const returnBlockedReason = (sale) => {
+    if (!sale) return 'Sale not found.';
+    if (isReturnNote(sale) || (sale.total || 0) <= 0) return 'This is a credit note, not an invoice.';
+    if (state.consignmentMovements.some(m => m.sale_id === sale.id)) {
+      return 'This sale is linked to consignment stock — handle it from the Consignment view.';
+    }
+    const customer = state.customers.find(c => c.id === sale.customerId);
+    if (customer?.is_consignee) return 'This customer is a consignment shop — use Consignment → Return.';
+    const done = returnedQtyByLine(sale.id);
+    const anyLeft = (sale.items || []).some((it, i) => (Number(it.quantity) || 0) - (done[i] || 0) > 0);
+    if (!anyLeft) return 'Every carton on this invoice has already been returned.';
+    if (toCents((sale.total || 0) - (sale.paid || 0)) <= 0) return 'Nothing is owed on this invoice, so a return cannot be credited against it.';
+    return null;
+  };
+
+  const openReturnForm = (sale) => {
+    setReturnForm({ saleId: sale.id, qty: {}, date: localDateString(), reason: '', key: newClientKey() });
+  };
+
+  const handleRecordReturn = (sale) => runSave(async () => {
+    const f = returnForm;
+    if (!f || f.saleId !== sale.id) return;
+    const done = returnedQtyByLine(sale.id);
+    const lines = [];
+    for (const [idxStr, raw] of Object.entries(f.qty)) {
+      const q = Number(raw) || 0;
+      if (q === 0) continue;
+      const idx = Number(idxStr);
+      const item = sale.items[idx];
+      const left = (Number(item?.quantity) || 0) - (done[idx] || 0);
+      if (!Number.isInteger(q) || q < 0) { alert('Cartons returned must be whole numbers.'); return; }
+      if (q > left) { alert(`Only ${left} carton(s) of ${SIZE_LABELS[item.size] || item.size} can still be returned from this invoice.`); return; }
+      lines.push({ line: idx, quantity: q, size: item.size, price: Number(item.price) || 0 });
+    }
+    if (lines.length === 0) { alert('Enter the number of cartons returned.'); return; }
+    if (!f.reason.trim()) { alert('A reason is required.'); return; }
+    if (!f.date) { alert('Pick the date the goods came back.'); return; }
+    if (f.date < sale.date) { alert(`A return cannot be dated before the invoice (${sale.date}).`); return; }
+
+    const value = toCents(lines.reduce((s, l) => s + l.quantity * l.price, 0));
+    const owed = toCents((sale.total || 0) - (sale.paid || 0));
+    if (value > owed) {
+      alert(`The return is worth KES ${value.toLocaleString()} but only KES ${owed.toLocaleString()} is still owed on ${sale.invoiceNumber}. A return worth more than the debt on the invoice is not supported.`);
+      return;
+    }
+    const customer = state.customers.find(c => c.id === sale.customerId);
+    const desc = lines.map(l => `${l.quantity}× ${SIZE_LABELS[l.size] || l.size} @ ${l.price.toLocaleString()}`).join(', ');
+    if (!confirm(
+      `Record a customer return against ${sale.invoiceNumber}?\n\n` +
+      `• ${desc}\n` +
+      `• A credit note dated ${f.date} for KES ${value.toLocaleString()}.\n` +
+      `• ${customer?.name || 'The customer'}'s debt falls by KES ${value.toLocaleString()}.\n` +
+      `• Sales revenue and cost of goods for ${f.date.slice(0, 7)} fall by the returned cartons.\n` +
+      `• The cartons go back into finished goods.\n\n` +
+      `Cash Collected is not affected. Continue?`
+    )) return;
+
+    const { data, error } = await withTimeout(supabase.rpc('record_customer_return', {
+      p_sale_id: sale.id,
+      p_lines: lines.map(l => ({ line: l.line, quantity: l.quantity })),
+      p_reason: f.reason.trim(),
+      p_date: f.date,
+      p_client_key: f.key,
+    }));
+    if (error || !data?.return_note) {
+      console.error('❌ Error recording return:', error);
+      alert(saveFailureMessage(
+        error,
+        'Could not record the return — nothing was changed. The invoice, the stock and the balance are as they were.',
+        "the customer's card for a CRN credit note",
+        true
+      ));
+      return;
+    }
+
+    let sales = upsertById(state.sales, data.invoice);
+    sales = upsertById(sales, data.return_note);
+    let payments = state.payments;
+    (data.payments || []).forEach(p => { payments = upsertById(payments, p); });
+    setState({ ...state, sales, payments, ...applyRpcRows(data) });
+    if (invoiceDetail?.id === sale.id) setInvoiceDetail(data.invoice);
+    setReturnForm(null);
+    alert(`Return recorded: credit note ${data.return_note.invoiceNumber} for KES ${Math.abs(data.return_note.total).toLocaleString()}.`);
+  });
+
+  // Exact inverse of the above. Refused server-side if the cartons have since
+  // been sold on (finished goods would go negative).
+  const handleDeleteReturn = async (note) => {
+    const original = state.sales.find(s => s.id === note.return_of_sale_id);
+    const value = Math.abs(note.total || 0);
+    const cartons = (note.items || []).map(i => `${-i.quantity}× ${SIZE_LABELS[i.size] || i.size}`).join(', ');
+    if (!confirm(
+      `Delete return ${note.invoiceNumber}?\n\n` +
+      `• ${original?.invoiceNumber || 'The invoice'} owes KES ${value.toLocaleString()} more again.\n` +
+      `• ${cartons} are taken back out of finished goods.\n` +
+      `• The revenue and cost of goods it reversed come back.\n\nThis cannot be undone.`
+    )) return;
+
+    const { data, error } = await withTimeout(supabase.rpc('delete_customer_return', { p_return_id: note.id }));
+    if (error) {
+      console.error('❌ Error deleting return:', error);
+      alert(deleteFailureMessage(
+        error,
+        'Could not delete this return — nothing was changed.',
+        "the customer's card for the CRN credit note"
+      ));
+      return;
+    }
+    setState({
+      ...state,
+      sales: (data?.invoice ? upsertById(state.sales, data.invoice) : state.sales).filter(s => s.id !== note.id),
+      payments: state.payments.filter(p => !(p.kind === 'return_credit' && p.reference === note.invoiceNumber)),
+      ...applyRpcRows(data),
+    });
+    if (invoiceDetail?.id === note.id) setInvoiceDetail(null);
+    else if (data?.invoice && invoiceDetail?.id === data.invoice.id) setInvoiceDetail(data.invoice);
   };
 
   // Delete Production Log — returns finished goods and restores raw materials.
@@ -7198,6 +7389,16 @@ export default function NorthernWaterSystemApp() {
                               <button onClick={() => setInvoiceDetail(sale)} className="text-sky-700 text-xs underline hover:text-sky-800">{sale.invoiceNumber}</button>
                             </div>
                             <p className="text-slate-500 text-xs">{sale.date}</p>
+                            {isReturnNote(sale) && (
+                              <span className="inline-block mt-1 text-xs px-2 py-0.5 rounded border bg-amber-50 text-amber-700 border-amber-200">
+                                Credit note · return from {state.sales.find(s => s.id === sale.return_of_sale_id)?.invoiceNumber || `Sale #${sale.return_of_sale_id}`}
+                              </span>
+                            )}
+                            {returnNotesFor(sale.id).length > 0 && (
+                              <span className="inline-block mt-1 text-xs px-2 py-0.5 rounded border bg-slate-100 text-slate-600 border-slate-200">
+                                Goods returned · {returnNotesFor(sale.id).map(r => r.invoiceNumber).join(', ')}
+                              </span>
+                            )}
                           </div>
                           <div className="text-right flex-shrink-0">
                             <p className="text-emerald-600 font-semibold text-sm">KES {sale.total.toLocaleString()}</p>
@@ -7233,13 +7434,14 @@ export default function NorthernWaterSystemApp() {
                             </button>
                           )}
                           {/* RLS only permits admin to delete sales — showing the
-                              button to managers produced silent failures. */}
+                              button to managers produced silent failures. A
+                              return credit note routes to its own delete (036). */}
                           {role === 'admin' && (
                             <button
                               onClick={() => handleDeleteSale(sale.id)}
                               className="flex items-center gap-1 text-xs text-rose-600 hover:text-rose-700 hover:bg-rose-50 px-2 py-1 rounded transition"
                             >
-                              <Trash2 className="w-3 h-3" /> Delete
+                              <Trash2 className="w-3 h-3" /> {isReturnNote(sale) ? 'Delete return' : 'Delete'}
                             </button>
                           )}
                         </div>
@@ -8274,8 +8476,20 @@ export default function NorthernWaterSystemApp() {
           const customer = state.customers.find(c => c.id === invoiceDetail.customerId);
           const balance = invoiceDetail.total - (invoiceDetail.paid || 0);
           const linkedPayments = state.payments.filter(p => p.saleId === invoiceDetail.id);
+          // Customer returns (migration 036). "Paid" below means money; the
+          // returned value is shown on its own line.
+          const isRN = isReturnNote(invoiceDetail);
+          const returned = isRN ? 0 : returnedOn(invoiceDetail.id);
+          const notes = isRN ? [] : returnNotesFor(invoiceDetail.id);
+          const originalInvoice = isRN ? state.sales.find(s => s.id === invoiceDetail.return_of_sale_id) : null;
+          const canReturn = role === 'admin' && !returnBlockedReason(invoiceDetail);
+          const rf = returnForm?.saleId === invoiceDetail.id ? returnForm : null;
+          const doneByLine = rf ? returnedQtyByLine(invoiceDetail.id) : {};
+          const rfValue = rf
+            ? toCents(invoiceDetail.items.reduce((s, it, i) => s + (Number(rf.qty[i]) || 0) * (Number(it.price) || 0), 0))
+            : 0;
           return (
-            <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4" onClick={() => setInvoiceDetail(null)}>
+            <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4" onClick={() => { setInvoiceDetail(null); setReturnForm(null); }}>
               {/* Sized to sit alongside the customer card rather than jumping
                   from 896px to 448px when you open an invoice from it. Height
                   stays a cap, not a fixed 85vh: an invoice is a short static
@@ -8303,10 +8517,109 @@ export default function NorthernWaterSystemApp() {
                     >
                       <Download className="w-3.5 h-3.5" /> Invoice
                     </button>
-                    <button onClick={() => setInvoiceDetail(null)} className="text-slate-400 hover:text-slate-700"><X className="w-5 h-5" /></button>
+                    <button onClick={() => { setInvoiceDetail(null); setReturnForm(null); }} className="text-slate-400 hover:text-slate-700"><X className="w-5 h-5" /></button>
                   </div>
                 </div>
                 <div className="p-4 md:p-6 space-y-4">
+                  {/* Customer returns (migration 036). */}
+                  {isRN && (
+                    <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 text-sm text-amber-800">
+                      <p className="font-semibold">Credit note — customer return</p>
+                      <p className="text-xs mt-1">
+                        Goods returned from{' '}
+                        {originalInvoice ? (
+                          <button onClick={() => { setReturnForm(null); setInvoiceDetail(originalInvoice); }} className="underline">{originalInvoice.invoiceNumber}</button>
+                        ) : `Sale #${invoiceDetail.return_of_sale_id}`}
+                        {invoiceDetail.return_reason ? ` · ${invoiceDetail.return_reason}` : ''}
+                      </p>
+                      {role === 'admin' && (
+                        <button
+                          onClick={() => handleDeleteReturn(invoiceDetail)}
+                          className="mt-2 flex items-center gap-1 text-xs text-rose-600 hover:text-rose-700 hover:bg-rose-50 px-2 py-1 rounded transition"
+                        >
+                          <Trash2 className="w-3 h-3" /> Delete return
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {notes.length > 0 && (
+                    <div className="bg-slate-100 border border-slate-200 rounded-lg p-3 text-sm text-slate-700">
+                      <p className="font-semibold">Goods returned</p>
+                      {notes.map(r => (
+                        <p key={r.id} className="text-xs mt-1">
+                          <button onClick={() => { setReturnForm(null); setInvoiceDetail(r); }} className="underline">{r.invoiceNumber}</button>
+                          {' '}on {r.date} · {(r.items || []).map(i => `${-i.quantity}× ${SIZE_LABELS[i.size] || i.size}`).join(', ')} · KES {Math.abs(r.total || 0).toLocaleString()}
+                          {r.return_reason ? ` · ${r.return_reason}` : ''}
+                        </p>
+                      ))}
+                    </div>
+                  )}
+                  {canReturn && !rf && (
+                    <button
+                      onClick={() => openReturnForm(invoiceDetail)}
+                      className="flex items-center gap-1.5 border border-amber-200 text-amber-700 hover:bg-amber-50 font-medium px-3 py-1.5 rounded-lg transition text-xs"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" /> Record customer return
+                    </button>
+                  )}
+                  {rf && (
+                    <div className="border border-amber-200 bg-amber-50/50 rounded-lg p-3 space-y-3">
+                      <p className="text-sm font-semibold text-slate-900">Customer return</p>
+                      <p className="text-xs text-slate-500">Credited at this invoice's prices. The cartons go back into finished goods.</p>
+                      <div className="space-y-2">
+                        {invoiceDetail.items.map((item, i) => {
+                          const left = (Number(item.quantity) || 0) - (doneByLine[i] || 0);
+                          if (left <= 0) return null;
+                          return (
+                            <div key={i} className="grid grid-cols-[1fr_auto_6rem] gap-3 items-center text-sm">
+                              <span className="text-slate-700">{SIZE_LABELS[item.size] || item.size} <span className="text-slate-400 text-xs">@ {Number(item.price).toLocaleString()}</span></span>
+                              <span className="text-slate-400 text-xs whitespace-nowrap">up to {left}</span>
+                              <input
+                                type="number" min="0" max={left} step="1" inputMode="numeric"
+                                value={rf.qty[i] ?? ''}
+                                onChange={(e) => setReturnForm({ ...rf, qty: { ...rf.qty, [i]: e.target.value } })}
+                                className="w-full border border-slate-200 rounded px-2 py-1 text-sm"
+                                placeholder="0"
+                              />
+                            </div>
+                          );
+                        })}
+                      </div>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                        <label className="text-xs text-slate-500">Date returned
+                          <input
+                            type="date" min={invoiceDetail.date} max={localDateString()}
+                            value={rf.date}
+                            onChange={(e) => setReturnForm({ ...rf, date: e.target.value })}
+                            className="mt-1 w-full border border-slate-200 rounded px-2 py-1 text-sm text-slate-900"
+                          />
+                        </label>
+                        <label className="text-xs text-slate-500">Reason
+                          <input
+                            type="text"
+                            value={rf.reason}
+                            onChange={(e) => setReturnForm({ ...rf, reason: e.target.value })}
+                            className="mt-1 w-full border border-slate-200 rounded px-2 py-1 text-sm text-slate-900"
+                            placeholder="e.g. Recalled to supply cash customers"
+                          />
+                        </label>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm text-slate-700">Credit: <strong>KES {rfValue.toLocaleString('en-US', { minimumFractionDigits: 2 })}</strong></span>
+                        <div className="flex gap-2">
+                          <button onClick={() => setReturnForm(null)} className="text-xs text-slate-600 hover:bg-slate-100 px-3 py-1.5 rounded-lg">Cancel</button>
+                          <button
+                            onClick={() => handleRecordReturn(invoiceDetail)}
+                            disabled={saving}
+                            className="text-xs bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-medium px-3 py-1.5 rounded-lg"
+                          >
+                            {saving ? 'Saving…' : 'Record return'}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
                   <div>
                     <p className="text-slate-500 text-xs">Customer</p>
                     <p className="text-slate-900 font-semibold">{customer?.name || 'Unknown'}</p>
@@ -8330,16 +8643,21 @@ export default function NorthernWaterSystemApp() {
                   </div>
 
                   <div className="bg-slate-50 rounded-lg p-3 space-y-1 text-sm">
-                    <div className="flex justify-between"><span className="text-slate-500">Total</span><span className="text-slate-900 font-semibold">KES {invoiceDetail.total.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span></div>
-                    <div className="flex justify-between"><span className="text-slate-500">Paid</span><span className="text-emerald-600 font-semibold">KES {(invoiceDetail.paid || 0).toLocaleString('en-US', { minimumFractionDigits: 2 })}</span></div>
-                    <div className="flex justify-between"><span className="text-slate-500">Balance</span><span className={`font-semibold ${balance > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>KES {balance.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span></div>
+                    <div className="flex justify-between"><span className="text-slate-500">{isRN ? 'Credit' : 'Total'}</span><span className="text-slate-900 font-semibold">KES {invoiceDetail.total.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span></div>
+                    {returned > 0 && (
+                      <div className="flex justify-between"><span className="text-slate-500">Less returns</span><span className="text-amber-700 font-semibold">KES {(-returned).toLocaleString('en-US', { minimumFractionDigits: 2 })}</span></div>
+                    )}
+                    {!isRN && <div className="flex justify-between"><span className="text-slate-500">Paid</span><span className="text-emerald-600 font-semibold">KES {((invoiceDetail.paid || 0) - returned).toLocaleString('en-US', { minimumFractionDigits: 2 })}</span></div>}
+                    {!isRN && <div className="flex justify-between"><span className="text-slate-500">Balance</span><span className={`font-semibold ${balance > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>KES {balance.toLocaleString('en-US', { minimumFractionDigits: 2 })}</span></div>}
                   </div>
 
-                  {linkedPayments.length > 0 && (
+                  {/* Return-credit legs (036) are shown as "Less returns" above,
+                      not as payments — no money moved. */}
+                  {linkedPayments.some(p => p.kind !== 'return_credit') && (
                     <div>
                       <p className="text-slate-500 text-xs mb-2">Payments against this invoice</p>
                       <div className="divide-y divide-slate-100">
-                        {linkedPayments.map(p => (
+                        {linkedPayments.filter(p => p.kind !== 'return_credit').map(p => (
                           <div key={p.id} className="flex justify-between items-center py-2 text-sm">
                             {/* A credit application carries no method — no money
                                 moved on this date, it was received earlier. */}
@@ -8398,7 +8716,9 @@ export default function NorthernWaterSystemApp() {
             ledger.push({
               date: s.date, order: 0,
               ref: s.invoiceNumber || `Sale #${s.id}`,
-              desc: (s.total || 0) < 0 ? 'Credit note' : `Invoice${items ? ' · ' + items : ''}`,
+              desc: isReturnNote(s)
+                ? `Credit note · goods returned from ${sales.find(x => x.id === s.return_of_sale_id)?.invoiceNumber || `Sale #${s.return_of_sale_id}`}${items ? ' · ' + items : ''}`
+                : (s.total || 0) < 0 ? 'Credit note' : `Invoice${items ? ' · ' + items : ''}`,
               debit: s.total || 0, credit: 0,
             });
             const paidViaPayments = payments.filter(p => p.saleId === s.id).reduce((sum, p) => sum + (p.amount || 0), 0);
@@ -8417,6 +8737,11 @@ export default function NorthernWaterSystemApp() {
             // shown — rendering both would put a payment and an equal negative
             // payment side by side for something that moved no money.
             if (p.kind === 'credit_applied' && !p.saleId) return;
+
+            // Customer-return settlement legs (migration 036). The credit note's
+            // own sale line already carries the -value, so the legs (+V on the
+            // invoice, -V on the credit note) move nothing here and are not shown.
+            if (p.kind === 'return_credit') return;
 
             // The other leg. Credit 0, deliberately: the money was credited to
             // this customer when it arrived as an on-account payment, and
@@ -8615,8 +8940,8 @@ export default function NorthernWaterSystemApp() {
                       <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg">
                         {salesNewestFirst.map(s => {
                           const outstanding = Math.round(((s.total || 0) - (s.paid || 0)) * 100) / 100;
-                          const label = outstanding <= 0 ? 'Paid' : (s.paid || 0) > 0 ? 'Part paid' : 'Unpaid';
-                          const colour = outstanding <= 0 ? 'emerald' : (s.paid || 0) > 0 ? 'amber' : 'rose';
+                          const label = isReturnNote(s) ? 'Return' : outstanding <= 0 ? 'Paid' : (s.paid || 0) > 0 ? 'Part paid' : 'Unpaid';
+                          const colour = isReturnNote(s) ? 'amber' : outstanding <= 0 ? 'emerald' : (s.paid || 0) > 0 ? 'amber' : 'rose';
                           return (
                             <div key={s.id} className="flex items-center">
                               <button
